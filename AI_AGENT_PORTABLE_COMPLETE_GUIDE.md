@@ -21,9 +21,11 @@ Plug the RP2350 into any PC (Windows, macOS, or Linux). It auto-detects the OS, 
 11. [Already-Installed Handling](#11-already-installed-handling)
 12. [Xiaomi MiMo API Reference](#12-xiaomi-mimo-api-reference)
 13. [Voice Architecture](#13-voice-architecture)
-14. [Wokwi Simulator (Test Before Building)](#14-wokwi-simulator-test-before-building)
-15. [First Run & Testing](#15-first-run--testing)
-16. [Troubleshooting](#16-troubleshooting)
+14. [Edge Impulse Wake Word Training](#14-edge-impulse-wake-word-training-optional-upgrade)
+15. [Wake Word Architecture](#15-wake-word-architecture)
+16. [Wokwi Simulator (Test Before Building)](#16-wokwi-simulator-test-before-building)
+17. [First Run & Testing](#17-first-run--testing)
+18. [Troubleshooting](#18-troubleshooting)
 
 ---
 
@@ -41,7 +43,7 @@ When you plug the RP2350 into a PC, this happens automatically:
 | 30s | Hermes configured | MiMo API key, model, Telegram bot, voice mode |
 | 35s | Hermes launched | Gateway (background) + TUI (new window) |
 | 38s | ESP32 provisioned | Wi-Fi + MiMo key + config sent via UART |
-| 42s | **FULL SYSTEM ACTIVE** | TUI on PC, Telegram bot online, LCD ready, voice button armed |
+| 42s | **FULL SYSTEM ACTIVE** | TUI on PC, Telegram bot online, LCD ready, voice wake word listening |
 
 ### Three Ways to Talk to the AI
 
@@ -51,7 +53,7 @@ When you plug the RP2350 into a PC, this happens automatically:
 |---|-----------|-----|-------|
 | **1** | **TUI Terminal** | Type in the Hermes terminal window on the PC | On the host PC |
 | **2** | **Telegram Bot** | Text or voice message to your bot from anywhere | Your phone |
-| **3** | **Voice Button** | Hold button on device → speak → release → see answer on LCD | On the device |
+| **3** | **Voice (Wake Word)** | Say "Hey MiMo" → speak → see answer on LCD | On the device |
 
 ---
 
@@ -137,13 +139,6 @@ Push a component leg or wire into any hole. Anything in the **same column** (abo
 | 11 | ESP32 **GPIO2** | INMP441 **SCK** | Purple | I2S Clock signal |
 | 12 | ESP32 **GPIO3** | INMP441 **SD** | Purple | I2S Data signal |
 
-#### Push Button (Yellow + Black)
-
-| # | From | To | Color | Why |
-|---|------|-----|-------|-----|
-| 13 | ESP32 **GPIO9** | Button **top-left leg** | Yellow | Detects button press |
-| 14 | Bottom (−) rail | Button **top-right leg** | Black | Completes the circuit |
-
 ### Before Powering On Checklist
 
 Verify each of these before plugging in:
@@ -159,8 +154,6 @@ Verify each of these before plugging in:
 - [ ] Purple wire: ESP32 GPIO1 → INMP441 WS
 - [ ] Purple wire: ESP32 GPIO2 → INMP441 SCK
 - [ ] Purple wire: ESP32 GPIO3 → INMP441 SD
-- [ ] Yellow wire: ESP32 GPIO9 → Button top-left
-- [ ] Black wire: bottom (−) rail → Button top-right
 
 **Safety:** No bare metal wires should touch each other. Double-check before plugging in.
 
@@ -433,7 +426,7 @@ def provision_esp32():
     uart.write(f"MIMOCFG|mimo-v2.5-pro|https://token-plan-sgp.xiaomimimo.com/v1\n".encode())
     time.sleep(0.5)
     bot_id = TELEGRAM_BOT_TOKEN.split(':')[0] if ':' in TELEGRAM_BOT_TOKEN else "N/A"
-    uart.write(f"STATUS|Ready - Hold button to talk!|Bot:{bot_id}|OS:{detected_os}\n".encode())
+    uart.write(f"STATUS|Say 'Hey MiMo' to talk!|Bot:{bot_id}|OS:{detected_os}\n".encode())
     time.sleep(0.5)
 
 def wait_for_esp32():
@@ -451,7 +444,7 @@ def wait_for_esp32():
 
 def main():
     print("=" * 55)
-    print("  AI Agent Portable v2.1")
+    print("  AI Agent Portable v3.0")
     print("  Auto OS | MiMo Token Plan SGP | Telegram | Voice")
     print("=" * 55)
     print(f"  TARGET_OS: {TARGET_OS}")
@@ -476,7 +469,7 @@ def main():
     print("[*] Hermes: Running")
     print("[*] MiMo: Direct API (token-plan-sgp)")
     print("[*] Telegram: Bot active")
-    print("[*] Voice: Ctrl+B (TUI) / hold button (device)")
+    print("[*] Voice: Ctrl+B (TUI) / say 'Hey MiMo' (device)")
     print("[*] ESP32: LCD + INMP441 active")
     print("=" * 55)
 
@@ -497,10 +490,11 @@ Upload this sketch via Arduino IDE. Replace `YOUR_WIT_AI_SERVER_TOKEN`, `YOUR_WI
 
 ```cpp
 /*
-  AI Agent Portable — ESP32-C6 Voice Display
+  AI Agent Portable — ESP32-C6 Voice Display (v3.0)
   Hardware: Waveshare ESP32-C6-LCD-1.47 + INMP441 I2S Mic
   API: https://token-plan-sgp.xiaomimimo.com/v1
   Auth: Header "api-key: tp-xxx"
+  Wake Word: RMS energy detection (hands-free, no button)
 */
 #include <WiFi.h>
 #include <HTTPClient.h>
@@ -515,16 +509,20 @@ Upload this sketch via Arduino IDE. Replace `YOUR_WIT_AI_SERVER_TOKEN`, `YOUR_WI
 #define I2S_SCK     2
 #define I2S_SD      3
 #define I2S_PORT    I2S_NUM_0
-#define BUTTON      9
 #define RGB_LED     8
 #define TFT_BL      22
 
 #define BAUD        115200
 #define WIFI_TIMEOUT 20000
 #define API_TIMEOUT  30000
-#define REC_MAX_S    10
+#define REC_MAX_S    3
 #define SAMPLE_RATE  16000
 #define BUF_SIZE     1024
+
+// Wake word detection parameters
+#define WAKEWORD_RMS_THRESHOLD  800
+#define WAKEWORD_MIN_DURATION   500
+#define WAKEWORD_COOLDOWN       3000
 
 char wifiSSID[64]     = "YOUR_WIFI_SSID";
 char wifiPassword[64] = "YOUR_WIFI_PASSWORD";
@@ -543,19 +541,20 @@ char userMsg[256] = "";
 char aiResp[512] = "";
 char statusMsg[128] = "Booting...";
 
-enum State { ST_BOOT, ST_WAIT_WIFI, ST_CONNECTING, ST_READY, ST_LISTENING, ST_TRANSCRIBING, ST_API_CALL, ST_ERROR };
+// State machine with wake word support
+enum State { ST_BOOT, ST_WAIT_WIFI, ST_CONNECTING, ST_IDLE, ST_WAKEWORD, 
+             ST_RECORDING, ST_TRANSCRIBING, ST_API_CALL, ST_ERROR };
 State state = ST_BOOT, lastState = ST_BOOT;
-unsigned long stateTime = 0, recStart = 0;
+unsigned long stateTime = 0, recStart = 0, wakewordStart = 0, lastWakeword = 0;
 int wifiRetry = 0;
 
 void setup() {
   Serial.begin(115200); delay(1000);
   FastLED.addLeds<WS2811, RGB_LED, GRB>(leds, 1);
   FastLED.setBrightness(50); leds[0] = CRGB::Blue; FastLED.show();
-  pinMode(BUTTON, INPUT_PULLUP);
   picoSerial.begin(BAUD, SERIAL_8N1, PICO_RX, PICO_TX);
   initI2S(); initDisplay(); showBoot();
-  delay(500); picoSerial.println("READY:ESP32-C6-v2.1-MiMoDirect");
+  delay(500); picoSerial.println("READY:ESP32-C6-v3.0-MiMoDirect-WakeWord");
   setState(ST_WAIT_WIFI);
 }
 
@@ -570,8 +569,9 @@ void initI2S() {
   i2s_pin_config_t pins = { .bck_io_num = I2S_SCK, .ws_io_num = I2S_WS,
     .data_out_num = I2S_PIN_NO_CHANGE, .data_in_num = I2S_SD };
   i2s_driver_install(I2S_PORT, &cfg, 0, NULL);
-  i2s_set_pin(I2S_PORT, &pins); i2s_stop(I2S_PORT);
+  i2s_set_pin(I2S_PORT, &pins);
   audioData = (uint8_t*)ps_malloc(SAMPLE_RATE * 2 * REC_MAX_S);
+  i2s_start(I2S_PORT);  // Start continuous listening for wake word
 }
 
 void initDisplay() {
@@ -584,7 +584,7 @@ void showBoot() {
   tft.setTextColor(TFT_CYAN, TFT_BLACK); tft.setTextSize(2); tft.setTextDatum(MC_DATUM);
   tft.drawString("AI AGENT", 86, 35, 2); tft.drawString("PORTABLE", 86, 60, 2);
   tft.setTextColor(TFT_MAGENTA, TFT_BLACK); tft.setTextSize(1);
-  tft.drawString("v2.1 | MiMo Direct | Voice", 86, 88, 1);
+  tft.drawString("v3.0 | MiMo Direct | Wake Word", 86, 88, 1);
   tft.drawLine(10, 105, 162, 105, TFT_DARKGREY);
   tft.setTextColor(TFT_YELLOW, TFT_BLACK); tft.drawString("Initializing...", 86, 125, 1);
 }
@@ -595,44 +595,99 @@ void setState(State s) {
   switch(s) {
     case ST_WAIT_WIFI: strcpy(statusMsg, "Wait Wi-Fi..."); break;
     case ST_CONNECTING: strcpy(statusMsg, "Connecting..."); break;
-    case ST_READY: strcpy(statusMsg, "Ready - Hold button!"); break;
-    case ST_LISTENING: strcpy(statusMsg, "Listening..."); break;
+    case ST_IDLE: strcpy(statusMsg, "Say 'Hey MiMo' to talk!"); break;
+    case ST_WAKEWORD: strcpy(statusMsg, "Wake word detected!"); break;
+    case ST_RECORDING: strcpy(statusMsg, "Listening..."); break;
     case ST_TRANSCRIBING: strcpy(statusMsg, "Transcribing..."); break;
     case ST_API_CALL: strcpy(statusMsg, "Talking to MiMo..."); break;
     default: break;
   }
 }
 
-void startRec() {
-  if (!audioData) return;
-  audioLen = 0; i2s_start(I2S_PORT); i2s_zero_dma_buffer(I2S_PORT);
-  recStart = millis(); setState(ST_LISTENING);
-  Serial.println("[🎤] Recording started");
+// ==================== WAKE WORD DETECTION ====================
+
+float calculateRMS() {
+  size_t bytesRead = 0;
+  int16_t samples[BUF_SIZE];
+  i2s_read(I2S_PORT, samples, sizeof(samples), &bytesRead, portMAX_DELAY);
+  int samplesRead = bytesRead / 2;
+  if (samplesRead == 0) return 0;
+
+  float sum = 0;
+  for (int i = 0; i < samplesRead; i++) {
+    sum += (float)samples[i] * (float)samples[i];
+  }
+  return sqrt(sum / samplesRead);
 }
 
-void stopRec() {
-  i2s_stop(I2S_PORT);
-  Serial.printf("[🎤] Stopped. %d bytes\n", audioLen);
-  if (audioLen > 0) { setState(ST_TRANSCRIBING); sendToWit(); }
-  else { strcpy(statusMsg, "No audio"); setState(ST_READY); }
+void checkWakeWord() {
+  if (millis() - lastWakeword < WAKEWORD_COOLDOWN) return;
+  if (state != ST_IDLE && state != ST_WAKEWORD) return;
+
+  float rms = calculateRMS();
+
+  if (rms > WAKEWORD_RMS_THRESHOLD) {
+    if (state == ST_IDLE) {
+      setState(ST_WAKEWORD);
+      wakewordStart = millis();
+      Serial.printf("[🎤] Wake word energy detected: %.0f\n", rms);
+    } else if (state == ST_WAKEWORD) {
+      if (millis() - wakewordStart >= WAKEWORD_MIN_DURATION) {
+        // Confirmed wake word - start recording
+        Serial.println("[🎤] Wake word confirmed! Starting recording...");
+        startRecording();
+      }
+    }
+  } else {
+    if (state == ST_WAKEWORD) {
+      // False trigger - energy dropped
+      setState(ST_IDLE);
+    }
+  }
 }
+
+void startRecording() {
+  if (!audioData) return;
+  audioLen = 0;
+  i2s_zero_dma_buffer(I2S_PORT);
+  recStart = millis();
+  setState(ST_RECORDING);
+  Serial.println("[🎤] Recording started (3 seconds)");
+}
+
+void stopRecording() {
+  Serial.printf("[🎤] Recording stopped. %d bytes captured\n", audioLen);
+  if (audioLen > 1000) {
+    setState(ST_TRANSCRIBING);
+    sendToWitAI();
+  } else {
+    strcpy(statusMsg, "No audio captured");
+    setState(ST_IDLE);
+  }
+}
+
+// ==================== MAIN LOOP ====================
 
 void loop() {
-  static bool lastBtn = true;
-  bool btn = digitalRead(BUTTON);
-  if (lastBtn && !btn) { delay(50); if (!digitalRead(BUTTON)) startRec(); }
-  if (!lastBtn && btn) { delay(50); if (digitalRead(BUTTON) && state == ST_LISTENING) stopRec(); }
-  lastBtn = btn;
+  // Always check for wake word when idle
+  if (state == ST_IDLE || state == ST_WAKEWORD) {
+    checkWakeWord();
+  }
 
-  if (state == ST_LISTENING) {
+  // Handle recording
+  if (state == ST_RECORDING) {
     size_t bytes = 0;
     i2s_read(I2S_PORT, audioBuf, sizeof(audioBuf), &bytes, portMAX_DELAY);
     if (bytes > 0 && audioLen + bytes <= SAMPLE_RATE * 2 * REC_MAX_S) {
-      memcpy(audioData + audioLen, audioBuf, bytes); audioLen += bytes;
+      memcpy(audioData + audioLen, audioBuf, bytes);
+      audioLen += bytes;
     }
-    if (millis() - recStart > REC_MAX_S * 1000) stopRec();
+    if (millis() - recStart >= REC_MAX_S * 1000) {
+      stopRecording();
+    }
   }
 
+  // Handle UART messages from Pico
   while (picoSerial.available()) {
     String msg = picoSerial.readStringUntil('\n'); msg.trim();
     if (msg.startsWith("WIFI|")) {
@@ -661,10 +716,11 @@ void loop() {
     }
   }
 
+  // Wi-Fi connection handling
   if (state == ST_CONNECTING) {
     if (WiFi.status() == WL_CONNECTED) {
       Serial.print("[+] Wi-Fi IP: "); Serial.println(WiFi.localIP());
-      setState(ST_READY);
+      setState(ST_IDLE);
     } else if (millis() - stateTime > WIFI_TIMEOUT) {
       wifiRetry++;
       if (wifiRetry >= 3) { strcpy(statusMsg, "Wi-Fi failed"); setState(ST_ERROR); }
@@ -672,15 +728,18 @@ void loop() {
     }
   }
 
+  // Render display
   if (millis() % 100 < 10 || state != lastState) { lastState = state; render(); }
 
+  // LED states
   unsigned long e = millis() - stateTime;
   switch(state) {
     case ST_BOOT: leds[0] = CRGB::Blue; break;
     case ST_WAIT_WIFI: leds[0] = (e/500)%2 ? CRGB::Blue : CRGB::Black; break;
     case ST_CONNECTING: leds[0] = (e/300)%2 ? CRGB::Yellow : CRGB::Black; break;
-    case ST_READY: leds[0] = CRGB::Green; break;
-    case ST_LISTENING: leds[0] = (e/100)%2 ? CRGB::Red : CRGB::Black; break;
+    case ST_IDLE: leds[0] = CRGB::Green; break;
+    case ST_WAKEWORD: leds[0] = CRGB::Orange; break;
+    case ST_RECORDING: leds[0] = (e/100)%2 ? CRGB::Red : CRGB::Black; break;
     case ST_TRANSCRIBING: leds[0] = (e/200)%2 ? CRGB::Orange : CRGB::Black; break;
     case ST_API_CALL: leds[0] = (e/200)%2 ? CRGB::Cyan : CRGB::Black; break;
     case ST_ERROR: leds[0] = (e/250)%2 ? CRGB::Red : CRGB::Black; break;
@@ -688,6 +747,8 @@ void loop() {
   FastLED.show();
   delay(10);
 }
+
+// ==================== DISPLAY RENDERING ====================
 
 void render() {
   if (state == ST_WAIT_WIFI) {
@@ -713,11 +774,11 @@ void render() {
     tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
     tft.drawString("Attempt " + String(wifiRetry) + "/3", 86, 108, 1);
   }
-  else if (state == ST_READY || state == ST_LISTENING || state == ST_TRANSCRIBING || state == ST_API_CALL) {
+  else if (state >= ST_IDLE && state <= ST_API_CALL) {
     static bool first = true; if (first) { tft.fillScreen(TFT_BLACK); first = false; }
     tft.fillRect(0, 0, 172, 38, TFT_DARKGREEN);
     tft.setTextColor(TFT_WHITE, TFT_DARKGREEN); tft.setTextSize(1); tft.setTextDatum(TL_DATUM);
-    tft.drawString("AI Agent v2.1", 4, 4, 1);
+    tft.drawString("AI Agent v3.0", 4, 4, 1);
     tft.setTextDatum(TR_DATUM);
     tft.drawString(String(WiFi.RSSI()) + "dBm", 168, 4, 1);
     tft.setTextDatum(TL_DATUM);
@@ -734,11 +795,18 @@ void render() {
     tft.drawLine(4, ay - 6, 168, ay - 6, TFT_DARKGREY);
     tft.setTextColor(TFT_GREEN, TFT_BLACK); tft.drawString("MiMo:", 4, ay, 1);
     tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK); drawWrap(aiResp, 4, ay + 14, 164, 11);
-    uint16_t fcol = (state == ST_LISTENING) ? TFT_RED : TFT_DARKGREY;
+
+    // Bottom bar color based on state
+    uint16_t fcol = TFT_DARKGREY;
+    String bottomText = "Say 'Hey MiMo' to talk";
+    if (state == ST_WAKEWORD) { fcol = TFT_ORANGE; bottomText = "WAKE WORD!"; }
+    else if (state == ST_RECORDING) { fcol = TFT_RED; bottomText = "RECORDING..."; }
+    else if (state == ST_TRANSCRIBING) { fcol = TFT_ORANGE; bottomText = "TRANSCRIBING..."; }
+    else if (state == ST_API_CALL) { fcol = TFT_CYAN; bottomText = "THINKING..."; }
     tft.fillRect(0, 282, 172, 38, fcol);
-    tft.setTextColor((state == ST_LISTENING) ? TFT_WHITE : TFT_BLACK, fcol);
+    tft.setTextColor(TFT_WHITE, fcol);
     tft.setTextDatum(MC_DATUM);
-    tft.drawString((state == ST_LISTENING) ? "RECORDING..." : "HOLD BUTTON to Talk", 86, 296, 1);
+    tft.drawString(bottomText, 86, 296, 1);
   }
   else if (state == ST_ERROR) {
     tft.fillScreen(TFT_BLACK);
@@ -758,83 +826,187 @@ void drawWrap(const char* text, int x, int y, int maxW, int lh) {
     if (tft.textWidth(test.c_str(), 1) > maxW || words[i] == '\n') {
       tft.drawString(line, x, cy, 1); cy += lh;
       line = (words[i] == '\n') ? "" : String(words[i]);
-    } else { line += words[i]; }
+    } else { line = test; }
   }
   if (line.length() > 0 && cy < 270) tft.drawString(line, x, cy, 1);
 }
 
-void sendToWit() {
-  Serial.println("[*] Sending to Wit.ai...");
-  WiFiClientSecure client; client.setInsecure();
-  if (!client.connect("api.wit.ai", 443)) {
-    strcpy(aiResp, "STT failed"); setState(ST_READY); return;
+// ==================== WIT.AI SPEECH-TO-TEXT ====================
+void sendToWitAI() {
+  Serial.println("[*] Sending audio to Wit.ai STT...");
+  
+  if (WiFi.status() != WL_CONNECTED) {
+    strcpy(aiResp, "Error: No Wi-Fi"); setState(ST_IDLE); return;
   }
-  String hdr = String("POST /speech?v=20230215 HTTP/1.1\r\n") +
+  
+  WiFiClientSecure client;
+  client.setInsecure();  // Skip cert verification
+  
+  if (!client.connect("api.wit.ai", 443)) {
+    Serial.println("[!] Failed to connect to Wit.ai");
+    strcpy(aiResp, "STT connection failed"); setState(ST_IDLE); return;
+  }
+  
+  // Build HTTP headers
+  String headers = String("POST /speech?v=20230215 HTTP/1.1\r\n") +
     "Host: api.wit.ai\r\n" +
     "Authorization: Bearer " + String(WIT_TOKEN) + "\r\n" +
     "Content-Type: audio/raw;encoding=signed-integer;bits=16;rate=16000;endian=little\r\n" +
     "Content-Length: " + String(audioLen) + "\r\n" +
     "Connection: close\r\n\r\n";
-  client.print(hdr);
+  
+  client.print(headers);
+  
+  // Send raw audio data in chunks
   size_t sent = 0;
-  while (sent < audioLen) { size_t chunk = min((size_t)512, audioLen - sent);
-    client.write(audioData + sent, chunk); sent += chunk; delay(1); }
-  String resp = ""; unsigned long to = millis() + 15000;
+  while (sent < audioLen) {
+    size_t chunk = min((size_t)512, audioLen - sent);
+    client.write(audioData + sent, chunk);
+    sent += chunk;
+    delay(1);
+  }
+  
+  Serial.println("[+] Audio sent, waiting for STT response...");
+  
+  // Read response
+  String response = "";
+  unsigned long timeout = millis() + 15000;
   while (client.connected() || client.available()) {
-    if (client.available()) resp += client.readStringUntil('\n') + "\n";
-    if (millis() > to) break; delay(1);
+    if (client.available()) {
+      String line = client.readStringUntil('\n');
+      response += line + "\n";
+    }
+    if (millis() > timeout) break;
+    delay(1);
   }
   client.stop();
-  int idx = resp.lastIndexOf("\"text\": \"");
-  if (idx >= 0) { int s = idx + 9, e = resp.indexOf("\"", s);
-    String txt = resp.substring(s, e); txt.toCharArray(userMsg, sizeof(userMsg));
-    Serial.print("[+] Transcript: "); Serial.println(txt);
-    callMiMo(txt);
-  } else { strcpy(aiResp, "Didn't catch that"); setState(ST_READY); }
+  
+  // Parse Wit.ai response — extract "text" field
+  parseWitResponse(response);
 }
 
-void callMiMo(String& query) {
-  if (WiFi.status() != WL_CONNECTED) { strcpy(aiResp, "No Wi-Fi"); setState(ST_READY); return; }
-  if (strlen(mimoKey) < 10) { strcpy(aiResp, "No API key"); setState(ST_READY); return; }
+void parseWitResponse(String& response) {
+  // Wit.ai returns JSON lines; find the last "text" field
+  String transcript = "";
+  int lastTextIndex = response.lastIndexOf("\"text\": \"");
+  
+  if (lastTextIndex >= 0) {
+    int start = lastTextIndex + 9;
+    int end = response.indexOf("\"", start);
+    if (end >= 0) {
+      transcript = response.substring(start, end);
+    }
+  }
+  
+  if (transcript.length() > 0) {
+    Serial.print("[+] Transcript: "); Serial.println(transcript);
+    transcript.toCharArray(userMsg, sizeof(userMsg));
+    
+    // Send to MiMo API
+    callMiMoAPI(transcript);
+  } else {
+    Serial.println("[!] No speech detected");
+    strcpy(aiResp, "I didn't catch that. Try saying 'Hey MiMo' again.");
+    setState(ST_IDLE);
+  }
+}
+
+// ==================== XIAOMI MIMO API ====================
+void callMiMoAPI(String& query) {
+  if (WiFi.status() != WL_CONNECTED) {
+    strcpy(aiResp, "Error: No Wi-Fi"); setState(ST_IDLE); return;
+  }
+  if (strlen(mimoKey) < 10) {
+    strcpy(aiResp, "Error: No API key"); setState(ST_IDLE); return;
+  }
+  
   setState(ST_API_CALL);
   Serial.println("[*] Calling Xiaomi MiMo...");
-  HTTPClient http; http.setTimeout(API_TIMEOUT);
-  String url = String(mimoUrl) + "/chat/completions";
-  http.begin(url);
+  
+  HTTPClient http;
+  http.setTimeout(API_TIMEOUT);
+  
+  String fullUrl = String(mimoUrl) + "/chat/completions";
+  http.begin(fullUrl);
+  
+  // MiMo uses "api-key" header (NOT "Authorization: Bearer")
   http.addHeader("Content-Type", "application/json");
   http.addHeader("api-key", String(mimoKey));
+  
+  // Build JSON payload
   StaticJsonDocument<1024> doc;
   doc["model"] = mimoModel;
   doc["temperature"] = 0.7;
   doc["max_completion_tokens"] = 1024;
-  JsonArray msgs = doc.createNestedArray("messages");
-  JsonObject sys = msgs.createNestedObject();
-  sys["role"] = "system";
-  sys["content"] = "You are MiMo, an AI assistant by Xiaomi. Keep responses under 200 characters for a small 172x320 LCD screen.";
-  JsonObject usr = msgs.createNestedObject();
-  usr["role"] = "user"; usr["content"] = query;
-  String payload; serializeJson(doc, payload);
-  int code = http.POST(payload);
-  if (code == HTTP_CODE_OK) {
-    String r = http.getString();
-    StaticJsonDocument<2048> d;
-    auto err = deserializeJson(d, r);
-    if (!err) {
-      JsonArray ch = d["choices"];
-      if (ch.size() > 0) {
-        const char* c = ch[0]["message"]["content"];
-        if (c) { String t = String(c); if (t.length() > 400) t = t.substring(0, 397) + "...";
-          t.toCharArray(aiResp, sizeof(aiResp)); Serial.println(t);
-        } else strcpy(aiResp, "No content");
-      } else strcpy(aiResp, "Empty response");
-    } else strcpy(aiResp, "Parse error");
-  } else { String e = "HTTP " + String(code); e.toCharArray(aiResp, sizeof(aiResp)); }
-  http.end(); setState(ST_READY);
+  
+  JsonArray messages = doc.createNestedArray("messages");
+  
+  JsonObject sysMsg = messages.createNestedObject();
+  sysMsg["role"] = "system";
+  sysMsg["content"] = "You are MiMo, an AI assistant developed by Xiaomi. You are running on a portable device with a small 172x320 LCD screen. Keep responses under 200 characters. Be concise and friendly.";
+  
+  JsonObject userMsg = messages.createNestedObject();
+  userMsg["role"] = "user";
+  userMsg["content"] = query;
+  
+  String payload;
+  serializeJson(doc, payload);
+  
+  // Send request
+  int httpCode = http.POST(payload);
+  
+  if (httpCode == HTTP_CODE_OK) {
+    String response = http.getString();
+    Serial.println("[+] MiMo API response received");
+    parseMiMoResponse(response);
+  } else {
+    Serial.print("[!] HTTP Error: "); Serial.println(httpCode);
+    String errorMsg = "HTTP Error: " + String(httpCode);
+    errorMsg.toCharArray(aiResp, sizeof(aiResp));
+  }
+  
+  http.end();
+  
+  // After displaying response, go back to idle listening
+  delay(2000);  // Give user 2 seconds to read the response
+  setState(ST_IDLE);
+  Serial.println("[+] Back to idle — say 'Hey MiMo' to talk again!\n");
+}
+
+void parseMiMoResponse(String& response) {
+  StaticJsonDocument<2048> doc;
+  DeserializationError error = deserializeJson(doc, response);
+  
+  if (error) {
+    Serial.print("[!] JSON parse error: "); Serial.println(error.c_str());
+    strcpy(aiResp, "Error parsing response");
+    return;
+  }
+  
+  JsonArray choices = doc["choices"];
+  if (choices.size() > 0) {
+    const char* content = choices[0]["message"]["content"];
+    if (content) {
+      String truncated = String(content);
+      if (truncated.length() > 400) {
+        truncated = truncated.substring(0, 397) + "...";
+      }
+      truncated.toCharArray(aiResp, sizeof(aiResp));
+      Serial.print("[+] AI: "); Serial.println(aiResp);
+    } else {
+      strcpy(aiResp, "No content in response");
+    }
+  } else {
+    const char* errorMsg = doc["error"]["message"];
+    if (errorMsg) {
+      String err = "API: " + String(errorMsg);
+      err.toCharArray(aiResp, sizeof(aiResp));
+    } else {
+      strcpy(aiResp, "Empty response from API");
+    }
+  }
 }
 ```
-
----
-
 ## 9. TFT_eSPI Setup for ESP32-C6
 
 The stock TFT_eSPI library does not support ESP32-C6 with Arduino ESP32 package 3.x. You need a modified version.
@@ -999,9 +1171,9 @@ print(completion.choices[0].message.content)
 The voice system uses a **hybrid edge-cloud architecture**:
 
 ```
-[Hold Button] → INMP441 captures audio (I2S, 16kHz, 16-bit PCM)
+["Hey MiMo"] → INMP441 captures audio (I2S, 16kHz, 16-bit PCM)
                     ↓
-            [Release Button] → audio buffered in ESP32 PSRAM
+            [RMS > threshold] → audio buffered in ESP32 PSRAM
                     ↓
             [HTTPS POST] → Wit.ai speech-to-text API
                     ↓
@@ -1014,7 +1186,7 @@ The voice system uses a **hybrid edge-cloud architecture**:
 
 | State | LED | LCD | What's Happening |
 |-------|-----|-----|-----------------|
-| **READY** | Solid Green | "Hold button to talk!" | Waiting for user |
+| **IDLE** | Solid Green | "Say 'Hey MiMo' to talk!" | Always listening |
 | **LISTENING** | Blinking Red | "RECORDING..." + timer | Capturing audio from INMP441 |
 | **TRANSCRIBING** | Blinking Orange | "Transcribing..." | Sending audio to Wit.ai STT |
 | **API_CALL** | Blinking Cyan | "Talking to MiMo..." | Querying MiMo, waiting for response |
@@ -1034,14 +1206,194 @@ Hermes on the host PC also has its own voice mode (`/voice on` in TUI, `Ctrl+B` 
 
 ---
 
-## 14. Wokwi Simulator (Test Before Building)
+
+## 14. Edge Impulse Wake Word Training (Optional Upgrade)
+
+The code above uses **RMS energy detection** as the wake word trigger — it detects when someone is speaking and starts recording. This works well in quiet environments but may trigger on loud noises.
+
+For more reliable "Hey MiMo" detection, train a custom wake word model on **Edge Impulse**:
+
+### Step 1: Create Project
+
+1. Go to [edgeimpulse.com](https://edgeimpulse.com) and create a free account
+2. Click **Create New Project** → Name: `hey-mimo-wakeword`
+3. Select **Keyword Spotting** template
+
+### Step 2: Collect Audio Samples
+
+You need three categories of audio:
+
+| Category | Quantity | What to Record |
+|----------|----------|----------------|
+| **"hey mimo"** | 50+ samples | You saying "Hey MiMo" at different distances, volumes, accents |
+| **"noise"** | 50+ samples | Background noise — typing, AC, TV, silence |
+| **"unknown"** | 50+ samples | Random words — "hello", "computer", "OK", "start" |
+
+**How to record:** Use your phone's voice recorder, transfer files to PC, upload to Edge Impulse via **Data Acquisition → Upload**.
+
+### Step 3: Train the Model
+
+1. **Impulse Design:**
+   - Processing block: **Audio (MFCC)**
+   - Learning block: **Classification (Neural Network)**
+   - Window size: 1000ms, Window increase: 250ms
+
+2. **MFCC Parameters** (default is fine):
+   - FFT length: 256
+   - Number of coefficients: 13
+   - Frame stride: 0.02s
+   - Frame length: 0.02s
+
+3. **Neural Network:**
+   - Architecture: **1D Convolutional** (default)
+   - Training cycles: 80
+   - Learning rate: 0.0005
+
+4. Click **Start Training** → wait 5-10 minutes
+
+### Step 4: Deploy to ESP32-C6
+
+1. Go to **Deployment** tab
+2. Select **Arduino library**
+3. Click **Build** → download ZIP file
+4. In Arduino IDE: **Sketch → Include Library → Add ZIP Library** → select downloaded ZIP
+5. Add `#include <hey-mimo-wakeword_inferencing.h>` to your sketch
+6. Replace the `calculateRMS()` and `checkWakeWord()` functions with Edge Impulse inference:
+
+```cpp
+#include <hey-mimo-wakeword_inferencing.h>
+
+// Buffer for Edge Impulse (1 second at 16kHz)
+int16_t eiBuffer[EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE];
+
+bool runEdgeImpulseInference() {
+  // Fill buffer with 1 second of audio
+  size_t samplesNeeded = EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE;
+  size_t samplesRead = 0;
+  
+  while (samplesRead < samplesNeeded) {
+    size_t bytesRead = 0;
+    i2s_read(I2S_PORT, audioBuf, sizeof(audioBuf), &bytesRead, portMAX_DELAY);
+    int samples = bytesRead / 2;
+    for (int i = 0; i < samples && samplesRead < samplesNeeded; i++) {
+      eiBuffer[samplesRead++] = audioBuf[i];
+    }
+  }
+  
+  // Run inference
+  signal_t signal;
+  numpy::int16_to_float(eiBuffer, eiBuffer, samplesNeeded);
+  ei_impulse_result_t result = { 0 };
+  
+  EI_IMPULSE_ERROR res = run_classifier(&signal, &result, false);
+  if (res != EI_IMPULSE_OK) return false;
+  
+  // Check if "hey mimo" probability > 0.8
+  for (size_t ix = 0; ix < EI_CLASSIFIER_LABEL_COUNT; ix++) {
+    if (strcmp(result.classification[ix].label, "hey_mimo") == 0) {
+      return result.classification[ix].value > 0.8;
+    }
+  }
+  return false;
+}
+```
+
+> **Note:** Edge Impulse model training is **optional**. The RMS energy detection in the main code works well for most environments. Use Edge Impulse if you experience false triggers from background noise.
+
+---
+
+
+## 15. Wake Word Architecture
+
+![Voice Wiring](voice_wiring_diagram.png)
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                       "HEY MIMO" WAKE WORD PIPELINE                         │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                             │
+│   [INMP441 Mic] ──I2S──┐                                                    │
+│        16kHz 16-bit    │                                                    │
+│                        ▼                                                    │
+│   ┌─────────────────────────────────┐                                       │
+│   │   ST_IDLE: Continuous Listening │                                       │
+│   │   ┌─────────────────────────┐   │                                       │
+│   │   │ calculateRMS() every 50ms│   │                                       │
+│   │   │  ↓ RMS > 800?            │   │                                       │
+│   │   │  ↓ Sustained 500ms?      │   │                                       │
+│   │   │  → WAKEWORD DETECTED!    │   │                                       │
+│   │   └─────────────────────────┘   │                                       │
+│   └─────────────────────────────────┘                                       │
+│                        │                                                    │
+│                        ▼                                                    │
+│   ┌─────────────────────────────────┐                                       │
+│   │   ST_RECORDING: 3-second capture │                                       │
+│   │   Buffer audio to PSRAM          │                                       │
+│   └─────────────────────────────────┘                                       │
+│                        │                                                    │
+│                        ▼                                                    │
+│   ┌─────────────────────────────────┐                                       │
+│   │   ST_TRANSCRIBING: Wit.ai STT   │                                       │
+│   │   HTTPS POST raw PCM audio       │                                       │
+│   │   → Extract "text" from JSON     │                                       │
+│   └─────────────────────────────────┘                                       │
+│                        │                                                    │
+│                        ▼                                                    │
+│   ┌─────────────────────────────────┐                                       │
+│   │   ST_API_CALL: Xiaomi MiMo      │                                       │
+│   │   POST /v1/chat/completions      │                                       │
+│   │   Header: api-key: tp-xxx        │                                       │
+│   └─────────────────────────────────┘                                       │
+│                        │                                                    │
+│                        ▼                                                    │
+│   ┌─────────────────────────────────┐                                       │
+│   │   LCD: Display response         │                                       │
+│   │   → 2-second delay for reading  │                                       │
+│   │   → Back to ST_IDLE listening   │                                       │
+│   └─────────────────────────────────┘                                       │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+### LED State Meanings
+
+| State | LED Color | Meaning |
+|-------|-----------|---------|
+| **ST_IDLE** | **Solid Green** | Always listening — say "Hey MiMo" |
+| **ST_WAKEWORD** | **Solid Orange** | Voice detected — starting recording |
+| **ST_RECORDING** | **Blinking Red** | Recording your question (3 seconds) |
+| **ST_TRANSCRIBING** | **Blinking Orange** | Converting speech to text |
+| **ST_API_CALL** | **Blinking Cyan** | Waiting for MiMo response |
+| **ST_ERROR** | **Blinking Red** | Something went wrong |
+
+### Wake Word Detection Parameters
+
+Tune these in the ESP32 code for your environment:
+
+| Parameter | Default | What It Does | Adjust If... |
+|-----------|---------|-------------|--------------|
+| `WAKEWORD_RMS_THRESHOLD` | 800 | Audio level to trigger | Too high = won't detect; too low = false triggers |
+| `WAKEWORD_MIN_DURATION` | 500ms | Minimum speech length to confirm | Shorter = faster but more false triggers |
+| `WAKEWORD_COOLDOWN` | 3000ms | Time before next detection | Prevents double-triggering |
+| `REC_MAX_S` | 3 | Recording duration after trigger | Longer = captures more but slower |
+
+To calibrate `WAKEWORD_RMS_THRESHOLD`:
+1. Upload the code
+2. Open Serial Monitor at 115200 baud
+3. Speak at normal volume — note the RMS values printed
+4. Set threshold to ~60% of your speaking RMS (e.g., if speaking = 1500, set threshold = 900)
+
+---
+
+
+## 16. Wokwi Simulator (Test Before Building)
 
 [Wokwi](https://wokwi.com/) is a free online circuit simulator. Test your UART and button logic virtually before wiring real hardware.
 
 ### What You CAN Test in Wokwi
 
 - UART communication between Pico and ESP32
-- Button press detection and debouncing
+- Code logic and state machine flow
 - LED blinking and state changes
 - Code logic and message parsing
 
@@ -1089,33 +1441,48 @@ void loop() {
 
 6. Click **▶ Play** → open Serial Monitor → select ESP32 → verify messages appear.
 
-### Project 2: Button Test
+### Project 2: I2S Microphone Test (Conceptual)
 
-Add a **Push Button** to the ESP32 project. Wire one leg to GPIO9, other leg to GND.
+Wokwi does not support the INMP441 I2S microphone in simulation. On real hardware:
 
 ```cpp
-#define BUTTON 9
+#include <driver/i2s.h>
+#define I2S_WS 1
+#define I2S_SCK 2
+#define I2S_SD 3
 void setup() {
   Serial.begin(115200);
-  pinMode(BUTTON, INPUT_PULLUP);
+  i2s_config_t cfg = {
+    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
+    .sample_rate = 16000, .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
+    .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
+    .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+    .dma_buf_count = 8, .dma_buf_len = 1024
+  };
+  i2s_driver_install(I2S_NUM_0, &cfg, 0, NULL);
+  i2s_pin_config_t pins = {.bck_io_num = I2S_SCK, .ws_io_num = I2S_WS,
+    .data_out_num = I2S_PIN_NO_CHANGE, .data_in_num = I2S_SD};
+  i2s_set_pin(I2S_NUM_0, &pins); i2s_start(I2S_NUM_0);
 }
 void loop() {
-  if (digitalRead(BUTTON) == LOW) {
-    Serial.println("BUTTON PRESSED!");
-    delay(200);
-  }
+  int16_t buf[1024]; size_t b = 0;
+  i2s_read(I2S_NUM_0, buf, sizeof(buf), &b, portMAX_DELAY);
+  if (b > 0) { long s = 0; for (int i = 0; i < b/2; i++) s += abs(buf[i]);
+    Serial.printf("Audio level: %ld\n", s/(b/2)); }
+  delay(100);
 }
 ```
 
-Click the button in the diagram with your mouse — Serial Monitor shows the press.
+Upload to real ESP32 — blow on the mic or speak — Serial Monitor shows audio levels.
 
 ---
 
-## 15. First Run & Testing
+## 17. First Run & Testing
 
 ### Pre-Flight Checklist
 
-- [ ] All 14 wire connections verified
+- [ ] All 12 wire connections verified
 - [ ] `code.py` edited with your 5 credentials
 - [ ] ESP32 `.ino` edited with Wi-Fi + Wit.ai token
 - [ ] TFT_eSPI modified for ESP32-C6
@@ -1127,20 +1494,23 @@ Click the button in the diagram with your mouse — Serial Monitor shows the pre
 | Time | Event | Where to See It |
 |------|-------|-----------------|
 | 0s | RP2350 boots, LED blinks 3× | On RP2350 board |
-| 2s | ESP32 LCD shows "AI AGENT PORTABLE v2.1" | On LCD screen |
+| 2s | ESP32 LCD shows "AI AGENT PORTABLE v3.0" | On LCD screen |
 | 4s | Terminal opens on host PC | PC screen |
 | 6s | Commands type automatically | Terminal window |
 | 15s | Hermes installs or "already installed" message | Terminal window |
 | 35s | Hermes TUI opens in new window | New window on PC |
-| 40s | LCD shows "Ready — Hold button to talk!" | LCD screen |
+| 40s | LCD shows "Say 'Hey MiMo' to talk!" | LCD screen |
 
 ### Test All Three Interfaces
 
 **Voice Test:**
-1. Hold the push button (LCD shows "RECORDING...", LED blinks red)
-2. Speak clearly: "What is machine learning?"
-3. Release the button
-4. LCD shows "Transcribing..." then "Talking to MiMo..." then the answer
+1. Wait for LED to turn **solid green** (idle listening)
+2. Say clearly: **"Hey MiMo, what is machine learning?"**
+3. LED turns **blinking red** — recording your voice
+4. LED turns **blinking orange** — transcribing
+5. LED turns **blinking cyan** — MiMo is thinking
+6. LCD shows MiMo's answer
+7. After 2 seconds, LED turns **solid green** — listening again
 
 **Telegram Test:**
 1. Open Telegram on your phone
@@ -1154,7 +1524,7 @@ Click the button in the diagram with your mouse — Serial Monitor shows the pre
 
 ---
 
-## 16. Troubleshooting
+## 18. Troubleshooting
 
 | Symptom | Most Likely Cause | Fix |
 |---------|------------------|-----|
@@ -1167,7 +1537,7 @@ Click the button in the diagram with your mouse — Serial Monitor shows the pre
 | Wi-Fi won't connect | Wrong UART wires or bad credentials | Verify orange wires GP0↔GPIO5 and GP1↔GPIO4 |
 | API returns HTTP 401/403 | Wrong auth header or invalid key | Verify `api-key: tp-xxx` header (not `Authorization: Bearer`); check key at console |
 | API returns HTTP 400 | Wrong model name or JSON field | Use `max_completion_tokens` not `max_tokens`; model is `mimo-v2.5-pro` |
-| Button no response | Not straddling center gap | Move button so 2 legs are on each side of the gap |
+| Wake word not detected | RMS threshold too high | Lower `WAKEWORD_RMS_THRESHOLD`; speak louder/closer |
 | No speech detected | INMP441 L/R pin not grounded | Connect L/R pin to GND (black wire) |
 | Garbled audio/transcript | Wrong I2S format | Verify 16kHz, 16-bit, little-endian, mono |
 | LED doesn't blink on RP2350 | LED on different GPIO | Try GP25 or GP6 if LED doesn't work |
@@ -1199,3 +1569,4 @@ This guide is self-contained. The only external files you need are the **diagram
 | MiMo API reference | [Section 12](#12-xiaomi-mimo-api-reference) |
 | Wokwi tutorial | [Section 14](#14-wokwi-simulator-test-before-building) |
 | Troubleshooting | [Section 16](#16-troubleshooting) |
+
